@@ -1,0 +1,303 @@
+"""
+Обучение E0–E4, логирование в MLflow.
+Запуск:
+    python -m src.train
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import mlflow
+import mlflow.sklearn
+import numpy as np
+import pandas as pd
+import yaml
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.linear_model import LinearRegression, Ridge
+from sklearn.model_selection import GroupKFold, cross_validate
+from sklearn.pipeline import Pipeline
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from src.data import data_version, frozen_split, load_raw
+from src.features import add_vproxy, build_preprocessor
+from src.metrics import bootstrap_ci, compute_metrics, prediction_interval
+
+
+# ---------- вспомогательное ----------
+
+def git_commit() -> str:
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"], text=True
+        ).strip()
+    except Exception:
+        return "unknown"
+
+
+def load_config(path: str = "configs/experiments.yaml") -> dict:
+    with open(path, encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+def plot_residuals(y_true, y_pred, path: Path, title: str):
+    res = np.asarray(y_true) - np.asarray(y_pred)
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+    axes[0].scatter(y_pred, res, alpha=0.6)
+    axes[0].axhline(0, color="red", ls="--")
+    axes[0].set_xlabel("predicted Weight")
+    axes[0].set_ylabel("residual = y - ŷ")
+    axes[0].set_title(f"{title}: residuals vs prediction")
+
+    axes[1].scatter(y_true, y_pred, alpha=0.6)
+    lim = [min(y_true.min(), y_pred.min()), max(y_true.max(), y_pred.max())]
+    axes[1].plot(lim, lim, "r--")
+    axes[1].set_xlabel("true Weight")
+    axes[1].set_ylabel("predicted Weight")
+    axes[1].set_title(f"{title}: predicted vs true")
+    fig.tight_layout()
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+
+
+def top_errors_table(test_df: pd.DataFrame, y_pred, k: int = 5) -> pd.DataFrame:
+    df = test_df.copy()
+    df["pred"] = y_pred
+    df["abs_err"] = (df["Weight"] - df["pred"]).abs()
+    return df.nlargest(k, "abs_err")
+
+
+def group_mae(df: pd.DataFrame, y_pred, by: str) -> pd.DataFrame:
+    tmp = df.copy()
+    tmp["pred"] = y_pred
+    tmp["abs_err"] = (tmp["Weight"] - tmp["pred"]).abs()
+    return tmp.groupby(by)["abs_err"].agg(["mean", "count"]).rename(
+        columns={"mean": "MAE", "count": "n"}
+    ).reset_index()
+
+
+# ---------- основной сценарий ----------
+
+def run(config: dict):
+    mlflow.set_tracking_uri(config["mlflow"]["tracking_uri"])
+    mlflow.set_experiment(config["mlflow"]["experiment_name"])
+
+    data_path = config["data"]["path"]
+    df = load_raw(data_path)
+    ver = data_version(data_path)
+
+    train_df, test_df, idx_tr, idx_te = frozen_split(
+        df,
+        target=config["data"]["target"],
+        test_size=config["data"]["test_size"],
+        random_state=config["data"]["random_state"],
+        stratify_by=config["data"]["stratify_by"],
+    )
+
+    y_tr, y_te = train_df["Weight"].values, test_df["Weight"].values
+    base_numeric = config["features"]["numeric_base"]
+    cat_cols = config["features"]["categorical"]
+
+    # общая CV-схема
+    cv = GroupKFold(n_splits=config["cv"]["n_splits"])
+
+    def cv_score(pipeline, X_train):
+        scores = cross_validate(
+            pipeline, X_train, y_tr,
+            groups=X_train[config["data"]["group_col"]],
+            cv=cv,
+            scoring=("neg_mean_squared_error", "neg_mean_absolute_error", "r2"),
+            return_train_score=False,
+        )
+        return {
+            "cv_mse_mean": -scores["test_neg_mean_squared_error"].mean(),
+            "cv_mse_std":  scores["test_neg_mean_squared_error"].std(),
+            "cv_mae_mean": -scores["test_neg_mean_absolute_error"].mean(),
+            "cv_mae_std":  scores["test_neg_mean_absolute_error"].std(),
+            "cv_r2_mean":  scores["test_r2"].mean(),
+            "cv_r2_std":   scores["test_r2"].std(),
+        }
+
+    results = {}
+
+    def finalize(run_name: str, pipeline, X_train, X_test, y_train, y_test, extra_params=None):
+        """Обучение, CV, тест, метрики, bootstrap CI, артефакты."""
+        with mlflow.start_run(run_name=run_name):
+            params = {
+                "data_version": ver,
+                "test_size": config["data"]["test_size"],
+                "random_state": config["data"]["random_state"],
+                "features_numeric": json.dumps(base_numeric),
+                "features_categorical": json.dumps(cat_cols),
+                "n_train": len(X_train),
+                "n_test": len(X_test),
+                "split_train_idx": json.dumps(idx_tr),
+                "split_test_idx": json.dumps(idx_te),
+            }
+            if extra_params:
+                params.update(extra_params)
+            mlflow.log_params(params)
+            mlflow.set_tags({"git_commit": git_commit(), "python": sys.version.split()[0]})
+
+            cv_metrics = cv_score(pipeline, X_train)
+            mlflow.log_metrics(cv_metrics)
+
+            pipeline.fit(X_train, y_train)
+            pred = pipeline.predict(X_test)
+            metrics = compute_metrics(y_test, pred)
+            mlflow.log_metrics({f"test_{k}": v for k, v in metrics.items()})
+
+            # Bootstrap CI
+            ci = bootstrap_ci(y_test, pred,
+                              n_boot=config["bootstrap"]["n_boot"],
+                              alpha=config["bootstrap"]["alpha"],
+                              random_state=config["bootstrap"]["random_state"])
+            for k, v in ci.items():
+                mlflow.log_metric(f"{k}_ci_lo", v["lo"])
+                mlflow.log_metric(f"{k}_ci_hi", v["hi"])
+
+            # Артефакты
+            art = Path("mlruns_artifacts") / run_name
+            art.mkdir(parents=True, exist_ok=True)
+
+            preds_df = test_df.copy()
+            preds_df["pred"] = pred
+            preds_df["residual"] = preds_df["Weight"] - preds_df["pred"]
+            preds_df.to_csv(art / "predictions.csv", index=False)
+            mlflow.log_artifact(str(art / "predictions.csv"))
+
+            plot_residuals(y_test, pred, art / "residuals.png", run_name)
+            mlflow.log_artifact(str(art / "residuals.png"))
+
+            top = top_errors_table(test_df, pred)
+            top.to_csv(art / "top_errors.csv", index=False)
+            mlflow.log_artifact(str(art / "top_errors.csv"))
+
+            by_species = group_mae(test_df, pred, "Species")
+            by_species.to_csv(art / "mae_by_species.csv", index=False)
+            mlflow.log_artifact(str(art / "mae_by_species.csv"))
+
+            mlflow.sklearn.log_model(
+                pipeline,
+                artifact_path="model",
+                skops_trusted_types=[
+                    "numpy.dtype",
+                    "sklearn.ensemble._hist_gradient_boosting.predictor.TreePredictor",
+                ],
+            )
+
+            results[run_name] = {
+                **metrics,
+                "cv_mse": cv_metrics["cv_mse_mean"],
+                "cv_mae": cv_metrics["cv_mae_mean"],
+                "cv_r2":  cv_metrics["cv_r2_mean"],
+                "mse_ci": (ci["mse"]["lo"], ci["mse"]["hi"]),
+                "mae_ci": (ci["mae"]["lo"], ci["mae"]["hi"]),
+                "r2_ci":  (ci["r2"]["lo"],  ci["r2"]["hi"]),
+            }
+            return pipeline, pred, ci
+
+    # ---------- E0: naive ----------
+    from sklearn.dummy import DummyRegressor
+    for strategy in ("mean", "median"):
+        pipe = Pipeline([
+            ("preprocess", build_preprocessor(base_numeric, cat_cols)),
+            ("reg", DummyRegressor(strategy=strategy)),
+        ])
+        finalize(f"E0_{strategy}", pipe, train_df, test_df, y_tr, y_te,
+                 extra_params={"model": f"Dummy({strategy})"})
+
+    # ---------- E1: LinearRegression ----------
+    for use_log in (False, True):
+        if use_log:
+            y_tr_use = np.log1p(y_tr)
+        else:
+            y_tr_use = y_tr
+
+        pipe = Pipeline([
+            ("preprocess", build_preprocessor(base_numeric, cat_cols)),
+            ("reg", LinearRegression()),
+        ])
+        # log-трансформация: оборачиваем в TransformedTargetRegressor
+        if use_log:
+            from sklearn.compose import TransformedTargetRegressor
+            pipe = Pipeline([
+                ("preprocess", build_preprocessor(base_numeric, cat_cols)),
+                ("reg", TransformedTargetRegressor(
+                    regressor=LinearRegression(),
+                    func=np.log1p, inverse_func=np.expm1,
+                )),
+            ])
+        finalize(f"E1_linear{'_log' if use_log else ''}",
+                 pipe, train_df, test_df, y_tr, y_te,
+                 extra_params={"model": "LinearRegression", "log_target": use_log})
+
+    # ---------- E2: Ridge (подбор alpha по CV) ----------
+    best_alpha, best_cv = None, np.inf
+    for alpha in config["models"]["ridge_alphas"]:
+        pipe = Pipeline([
+            ("preprocess", build_preprocessor(base_numeric, cat_cols)),
+            ("reg", Ridge(alpha=alpha)),
+        ])
+        m = cv_score(pipe, train_df)
+        if m["cv_mse_mean"] < best_cv:
+            best_cv, best_alpha = m["cv_mse_mean"], alpha
+
+    pipe = Pipeline([
+        ("preprocess", build_preprocessor(base_numeric, cat_cols)),
+        ("reg", Ridge(alpha=best_alpha)),
+    ])
+    finalize("E2_ridge", pipe, train_df, test_df, y_tr, y_te,
+             extra_params={"model": "Ridge", "alpha": best_alpha})
+
+    # ---------- E3: HistGradientBoosting ----------
+    hgb_params = config["models"]["hgb"]
+    pipe = Pipeline([
+        ("preprocess", build_preprocessor(base_numeric, cat_cols)),
+        ("reg", HistGradientBoostingRegressor(**hgb_params)),
+    ])
+    finalize("E3_hgb", pipe, train_df, test_df, y_tr, y_te,
+             extra_params={"model": "HistGradientBoosting", **hgb_params})
+
+    # ---------- E4: Vproxy (на Ridge — устойчив к мультиколлинеарности) ----------
+    if config["features"]["add_vproxy"]:
+        train_v = add_vproxy(train_df)
+        test_v = add_vproxy(test_df)
+        num_v = base_numeric + ["Vproxy"]
+        pipe = Pipeline([
+            ("preprocess", build_preprocessor(num_v, cat_cols)),
+            ("reg", Ridge(alpha=best_alpha)),
+        ])
+        finalize("E4_ridge_vproxy", pipe, train_v, test_v, y_tr, y_te,
+                 extra_params={"model": "Ridge", "alpha": best_alpha,
+                               "features": json.dumps(num_v)})
+
+        # Контроль: линейная без Vproxy — для сравнения мультиколлинеарности
+        pipe_lin = Pipeline([
+            ("preprocess", build_preprocessor(base_numeric, cat_cols)),
+            ("reg", LinearRegression()),
+        ])
+        pipe_lin_v = Pipeline([
+            ("preprocess", build_preprocessor(num_v, cat_cols)),
+            ("reg", LinearRegression()),
+        ])
+        finalize("E4_linear_vproxy", pipe_lin_v, train_v, test_v, y_tr, y_te,
+                 extra_params={"model": "LinearRegression", "with_vproxy": True})
+
+    # ---------- сводка ----------
+    summary = pd.DataFrame(results).T
+    summary.to_csv("reports/summary.csv")
+    print("\n=== SUMMARY ===")
+    print(summary.round(3).to_string())
+    return results
+
+
+if __name__ == "__main__":
+    cfg = load_config()
+    run(cfg)

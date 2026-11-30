@@ -4,15 +4,24 @@ verify_ssl = true
 name = "pypi"
 
 [packages]
+pandas = "*"
+numpy = "*"
+scipy = "*"
+scikit-learn = ">=1.4"
+mlflow = ">=2.10"
+matplotlib = "*"
+seaborn = "*"
+pyyaml = "*"
+statsmodels = "*"
 dash = "*"
 dash-bootstrap-components = "*"
-pandas = "*"
-statsmodels = "*"
 gunicorn = "*"
 
 [dev-packages]
 jupyter = "*"
 ipykernel = "*"
+pytest = "*"
+pytest-cov = "*"
 
 [requires]
 python_version = "3.14.10"

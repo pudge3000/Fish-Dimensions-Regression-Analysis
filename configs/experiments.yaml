@@ -1,0 +1,36 @@
+data:
+    path: assets/data/Fish.csv
+    target: Weight
+    test_size: 0.2
+    random_state: 42
+    stratify_by: Species      # сохраняем пропорции видов
+    group_col: Species        # для GroupKFold
+
+cv:
+    n_splits: 5
+    shuffle: true
+    random_state: 42
+
+bootstrap:
+    n_boot: 1000
+    alpha: 0.05               # 95% CI
+    random_state: 42
+
+features:
+    numeric_base: [Length1, Length2, Length3, Height, Width]
+    categorical: [Species]
+    # E4: производный признак
+    add_vproxy: true
+
+models:
+    ridge_alphas: [0.01, 0.1, 1.0, 10.0, 100.0]
+    hgb:
+        max_iter: 300
+        learning_rate: 0.05
+        max_depth: 6
+        min_samples_leaf: 5
+        random_state: 42
+
+mlflow:
+    experiment_name: lab02-fish-weight
+    tracking_uri: sqlite:///mlflow.db
