@@ -20,7 +20,6 @@ import pandas as pd
 import yaml
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.linear_model import LinearRegression, Ridge
-from sklearn.model_selection import GroupKFold, cross_validate
 from sklearn.pipeline import Pipeline
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -28,6 +27,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.data import data_version, frozen_split, load_raw
 from src.features import add_vproxy, build_preprocessor
 from src.metrics import bootstrap_ci, compute_metrics, prediction_interval
+from sklearn.model_selection import (
+    GroupKFold, StratifiedGroupKFold, cross_validate,
+)
 
 
 # ---------- вспомогательное ----------
@@ -107,27 +109,41 @@ def run(config: dict):
     # общая CV-схема
     cv = GroupKFold(n_splits=config["cv"]["n_splits"])
 
-    def cv_score(pipeline, X_train):
+    def cv_score(pipeline, X_train, y_train, groups, mode="stratified_group"):
+        """mode: 'stratified_group' (primary) или 'group' (diagnostic)."""
+        n = config["cv"]["n_splits"]
+        rs = config["cv"]["random_state"]
+
+        if mode == "group":
+            splitter = GroupKFold(n_splits=n)
+            splits = list(splitter.split(X_train, y_train, groups))
+        else:
+            # стратификация по бинам веса, группы — по Species
+            y_bins = np.digitize(y_train, bins=np.quantile(y_train, [1 / 3, 2 / 3]))
+            splitter = StratifiedGroupKFold(n_splits=n, shuffle=True,
+                                            random_state=rs)
+            splits = list(splitter.split(X_train, y_bins, groups))
+
         scores = cross_validate(
-            pipeline, X_train, y_tr,
-            groups=X_train[config["data"]["group_col"]],
-            cv=cv,
+            pipeline, X_train, y_train,
+            cv=splits,
             scoring=("neg_mean_squared_error", "neg_mean_absolute_error", "r2"),
             return_train_score=False,
         )
         return {
-            "cv_mse_mean": -scores["test_neg_mean_squared_error"].mean(),
-            "cv_mse_std":  scores["test_neg_mean_squared_error"].std(),
-            "cv_mae_mean": -scores["test_neg_mean_absolute_error"].mean(),
-            "cv_mae_std":  scores["test_neg_mean_absolute_error"].std(),
-            "cv_r2_mean":  scores["test_r2"].mean(),
-            "cv_r2_std":   scores["test_r2"].std(),
+            "mse_mean": -scores["test_neg_mean_squared_error"].mean(),
+            "mse_std": scores["test_neg_mean_squared_error"].std(),
+            "mae_mean": -scores["test_neg_mean_absolute_error"].mean(),
+            "mae_std": scores["test_neg_mean_absolute_error"].std(),
+            "r2_mean": scores["test_r2"].mean(),
+            "r2_std": scores["test_r2"].std(),
         }
 
     results = {}
 
-    def finalize(run_name: str, pipeline, X_train, X_test, y_train, y_test, extra_params=None):
-        """Обучение, CV, тест, метрики, bootstrap CI, артефакты."""
+    def finalize(run_name, pipeline, X_train, X_test, y_train, y_test,
+                 groups_train, extra_params=None):
+        """Обучение, CV (primary + group), тест, метрики, bootstrap CI, артефакты."""
         with mlflow.start_run(run_name=run_name):
             params = {
                 "data_version": ver,
@@ -143,26 +159,49 @@ def run(config: dict):
             if extra_params:
                 params.update(extra_params)
             mlflow.log_params(params)
-            mlflow.set_tags({"git_commit": git_commit(), "python": sys.version.split()[0]})
+            mlflow.set_tags({"git_commit": git_commit(),
+                             "python": sys.version.split()[0]})
 
-            cv_metrics = cv_score(pipeline, X_train)
-            mlflow.log_metrics(cv_metrics)
+            # --- CV: primary (StratifiedKFold) + diagnostic (GroupKFold) ---
+            cv_primary = cv_score(pipeline, X_train, y_train, groups_train,
+                                  mode="stratified")
+            cv_diag = cv_score(pipeline, X_train, y_train, groups_train,
+                               mode="group")
+            mlflow.log_metrics({f"cv_{k}": v for k, v in cv_primary.items()})
+            mlflow.log_metrics({f"cv_group_{k}": v for k, v in cv_diag.items()})
 
+            # --- fit + test ---
             pipeline.fit(X_train, y_train)
             pred = pipeline.predict(X_test)
+
+            # --- защита от отрицательных/невозможных предсказаний ---
+            n_negative = int((pred < 0).sum())
+            n_over_2000 = int((pred > 2000).sum())
+            mlflow.log_metrics({
+                "n_negative_pred": n_negative,
+                "n_over_2000_pred": n_over_2000,
+            })
+            if n_negative > 0:
+                print(f"[{run_name}] WARNING: {n_negative} negative predictions!")
+            if n_over_2000 > 0:
+                print(f"[{run_name}] WARNING: {n_over_2000} predictions > 2000 g "
+                      f"(max Weight in train = {train_df['Weight'].max():.0f})")
+
             metrics = compute_metrics(y_test, pred)
             mlflow.log_metrics({f"test_{k}": v for k, v in metrics.items()})
 
-            # Bootstrap CI
-            ci = bootstrap_ci(y_test, pred,
-                              n_boot=config["bootstrap"]["n_boot"],
-                              alpha=config["bootstrap"]["alpha"],
-                              random_state=config["bootstrap"]["random_state"])
+            # --- bootstrap CI ---
+            ci = bootstrap_ci(
+                y_test, pred,
+                n_boot=config["bootstrap"]["n_boot"],
+                alpha=config["bootstrap"]["alpha"],
+                random_state=config["bootstrap"]["random_state"],
+            )
             for k, v in ci.items():
                 mlflow.log_metric(f"{k}_ci_lo", v["lo"])
                 mlflow.log_metric(f"{k}_ci_hi", v["hi"])
 
-            # Артефакты
+            # --- артефакты ---
             art = Path("mlruns_artifacts") / run_name
             art.mkdir(parents=True, exist_ok=True)
 
@@ -183,26 +222,34 @@ def run(config: dict):
             by_species.to_csv(art / "mae_by_species.csv", index=False)
             mlflow.log_artifact(str(art / "mae_by_species.csv"))
 
-            mlflow.sklearn.log_model(
-                pipeline,
-                artifact_path="model",
-                skops_trusted_types=[
-                    "numpy.dtype",
-                    "sklearn.ensemble._hist_gradient_boosting.predictor.TreePredictor",
-                ],
-            )
+            # --- сохранение модели (skops trusted types) ---
+            TRUSTED = config["mlflow"].get("skops_trusted_types", ["numpy.dtype"])
+            try:
+                mlflow.sklearn.log_model(
+                    pipeline, name="model", skops_trusted_types=TRUSTED,
+                )
+            except TypeError:
+                mlflow.sklearn.log_model(
+                    pipeline, artifact_path="model", skops_trusted_types=TRUSTED,
+                )
 
             results[run_name] = {
                 **metrics,
-                "cv_mse": cv_metrics["cv_mse_mean"],
-                "cv_mae": cv_metrics["cv_mae_mean"],
-                "cv_r2":  cv_metrics["cv_r2_mean"],
+                "cv_mse": cv_primary["mse_mean"],
+                "cv_mae": cv_primary["mae_mean"],
+                "cv_r2": cv_primary["r2_mean"],
+                "cv_group_mse": cv_diag["mse_mean"],
+                "cv_group_mae": cv_diag["mae_mean"],
+                "cv_group_r2": cv_diag["r2_mean"],
                 "mse_ci": (ci["mse"]["lo"], ci["mse"]["hi"]),
                 "mae_ci": (ci["mae"]["lo"], ci["mae"]["hi"]),
-                "r2_ci":  (ci["r2"]["lo"],  ci["r2"]["hi"]),
+                "r2_ci": (ci["r2"]["lo"], ci["r2"]["hi"]),
+                "n_negative": n_negative,
+                "n_over_2000": n_over_2000,
             }
             return pipeline, pred, ci
 
+    groups_tr = train_df[config["data"]["group_col"]].values
     # ---------- E0: naive ----------
     from sklearn.dummy import DummyRegressor
     for strategy in ("mean", "median"):
@@ -210,7 +257,7 @@ def run(config: dict):
             ("preprocess", build_preprocessor(base_numeric, cat_cols)),
             ("reg", DummyRegressor(strategy=strategy)),
         ])
-        finalize(f"E0_{strategy}", pipe, train_df, test_df, y_tr, y_te,
+        finalize(f"E0_{strategy}", pipe, train_df, test_df, y_tr, y_te, groups_tr,
                  extra_params={"model": f"Dummy({strategy})"})
 
     # ---------- E1: LinearRegression ----------
@@ -235,7 +282,7 @@ def run(config: dict):
                 )),
             ])
         finalize(f"E1_linear{'_log' if use_log else ''}",
-                 pipe, train_df, test_df, y_tr, y_te,
+                 pipe, train_df, test_df, y_tr, y_te, groups_tr,
                  extra_params={"model": "LinearRegression", "log_target": use_log})
 
     # ---------- E2: Ridge (подбор alpha по CV) ----------
@@ -245,15 +292,15 @@ def run(config: dict):
             ("preprocess", build_preprocessor(base_numeric, cat_cols)),
             ("reg", Ridge(alpha=alpha)),
         ])
-        m = cv_score(pipe, train_df)
-        if m["cv_mse_mean"] < best_cv:
-            best_cv, best_alpha = m["cv_mse_mean"], alpha
+        m = cv_score(pipe, train_df, y_tr, groups_tr, mode="stratified_group")
+        if m["mse_mean"] < best_cv:
+            best_cv, best_alpha = m["mse_mean"], alpha
 
     pipe = Pipeline([
         ("preprocess", build_preprocessor(base_numeric, cat_cols)),
         ("reg", Ridge(alpha=best_alpha)),
     ])
-    finalize("E2_ridge", pipe, train_df, test_df, y_tr, y_te,
+    finalize("E2_ridge", pipe, train_df, test_df, y_tr, y_te, groups_tr,
              extra_params={"model": "Ridge", "alpha": best_alpha})
 
     # ---------- E3: HistGradientBoosting ----------
@@ -262,7 +309,7 @@ def run(config: dict):
         ("preprocess", build_preprocessor(base_numeric, cat_cols)),
         ("reg", HistGradientBoostingRegressor(**hgb_params)),
     ])
-    finalize("E3_hgb", pipe, train_df, test_df, y_tr, y_te,
+    finalize("E3_hgb", pipe, train_df, test_df, y_tr, y_te, groups_tr,
              extra_params={"model": "HistGradientBoosting", **hgb_params})
 
     # ---------- E4: Vproxy (на Ridge — устойчив к мультиколлинеарности) ----------
@@ -274,10 +321,9 @@ def run(config: dict):
             ("preprocess", build_preprocessor(num_v, cat_cols)),
             ("reg", Ridge(alpha=best_alpha)),
         ])
-        finalize("E4_ridge_vproxy", pipe, train_v, test_v, y_tr, y_te,
+        finalize("E4_ridge_vproxy", pipe, train_v, test_v, y_tr, y_te, groups_tr,
                  extra_params={"model": "Ridge", "alpha": best_alpha,
                                "features": json.dumps(num_v)})
-
         # Контроль: линейная без Vproxy — для сравнения мультиколлинеарности
         pipe_lin = Pipeline([
             ("preprocess", build_preprocessor(base_numeric, cat_cols)),
@@ -287,7 +333,7 @@ def run(config: dict):
             ("preprocess", build_preprocessor(num_v, cat_cols)),
             ("reg", LinearRegression()),
         ])
-        finalize("E4_linear_vproxy", pipe_lin_v, train_v, test_v, y_tr, y_te,
+        finalize("E4_linear_vproxy", pipe_lin_v, train_v, test_v, y_tr, y_te, groups_tr,
                  extra_params={"model": "LinearRegression", "with_vproxy": True})
 
     # ---------- сводка ----------

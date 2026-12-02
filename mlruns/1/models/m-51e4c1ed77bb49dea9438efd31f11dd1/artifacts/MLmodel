@@ -1,0 +1,24 @@
+artifact_path: /home/siren/lab/ii/lab2/Fish-Dimensions-Regression-Analysis/mlruns/1/models/m-51e4c1ed77bb49dea9438efd31f11dd1/artifacts
+flavors:
+  python_function:
+    env:
+      conda: conda.yaml
+      virtualenv: python_env.yaml
+    loader_module: mlflow.sklearn
+    model_path: model.skops
+    predict_fn: predict
+    python_version: 3.14.10
+  sklearn:
+    code: null
+    pickled_model: model.skops
+    serialization_format: skops
+    sklearn_version: 1.9.1
+    skops_trusted_types:
+    - numpy.dtype
+mlflow_version: 3.18.0
+model_id: m-51e4c1ed77bb49dea9438efd31f11dd1
+model_size_bytes: 179393
+model_uuid: m-51e4c1ed77bb49dea9438efd31f11dd1
+prompts: null
+run_id: 2579ef3d5e484218bbdc30ee3c5a4194
+utc_time_created: '2026-12-01 18:27:36.080730'
