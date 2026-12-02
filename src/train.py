@@ -26,11 +26,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.data import data_version, frozen_split, load_raw
 from src.features import add_vproxy, build_preprocessor
-from src.metrics import bootstrap_ci, compute_metrics, prediction_interval
+from src.metrics import (
+    bootstrap_ci,
+    compare_intervals,
+    compute_metrics,
+    interval_coverage,
+    out_of_fold_residuals,
+    prediction_interval,
+    residual_quantiles,
+)
 from sklearn.model_selection import (
     GroupKFold, StratifiedGroupKFold, cross_validate,
 )
-
+from sklearn.base import clone
 
 # ---------- вспомогательное ----------
 
@@ -47,6 +55,69 @@ def load_config(path: str = "configs/experiments.yaml") -> dict:
     with open(path, encoding="utf-8") as f:
         return yaml.safe_load(f)
 
+def _make_splits(X, y, groups, config, mode="stratified_group"):
+    """Возвращает (splitter, list_of_splits) — те же, что в cv_score."""
+    n = config["cv"]["n_splits"]
+    rs = config["cv"]["random_state"]
+    if mode == "group":
+        splitter = GroupKFold(n_splits=n)
+        splits = list(splitter.split(X, y, groups))
+    else:
+        y_bins = np.digitize(y, bins=np.quantile(y, [1/3, 2/3]))
+        splitter = StratifiedGroupKFold(n_splits=n, shuffle=True, random_state=rs)
+        splits = list(splitter.split(X, y_bins, groups))
+    return splitter, splits
+
+
+def plot_prediction_intervals(y_true, y_pred, lo, hi, path, title):
+    """График: истина, прогноз и интервал прогноза, отсортированный по ŷ."""
+    y_true = np.asarray(y_true)
+    y_pred = np.asarray(y_pred)
+    lo = np.asarray(lo)
+    hi = np.asarray(hi)
+    order = np.argsort(y_pred)
+    idx = np.arange(len(y_pred))
+
+    fig, ax = plt.subplots(figsize=(10, 5))
+    ax.errorbar(
+        idx, y_pred[order],
+        yerr=[y_pred[order] - lo[order], hi[order] - y_pred[order]],
+        fmt="o", color="C0", ecolor="C0", alpha=0.5, capsize=3,
+        label="prediction ± 95% PI",
+    )
+    ax.scatter(idx, y_true[order], color="C3", s=25, label="true", zorder=3)
+    ax.set_xlabel("test sample (sorted by prediction)")
+    ax.set_ylabel("Weight, г")
+    ax.set_title(f"{title}: prediction intervals (95%)")
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+
+
+def plot_ci_comparison(results: dict, path: Path):
+    """Сравнение bootstrap-CI метрик по моделям (error bars)."""
+    names = list(results.keys())
+    mse_lo = [results[n]["mse_ci"][0] for n in names]
+    mse_hi = [results[n]["mse_ci"][1] for n in names]
+    mse_pt = [results[n]["mse"] for n in names]
+
+    fig, ax = plt.subplots(figsize=(10, 4))
+    x = np.arange(len(names))
+    ax.errorbar(
+        x, mse_pt,
+        yerr=[np.array(mse_pt) - np.array(mse_lo),
+              np.array(mse_hi) - np.array(mse_pt)],
+        fmt="o", capsize=5, color="C0",
+    )
+    ax.set_xticks(x)
+    ax.set_xticklabels(names, rotation=30, ha="right")
+    ax.set_ylabel("Test MSE (95% bootstrap CI)")
+    ax.set_title("Bootstrap CI метрик по моделям")
+    ax.set_yscale("log")
+    fig.tight_layout()
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
 
 def plot_residuals(y_true, y_pred, path: Path, title: str):
     res = np.asarray(y_true) - np.asarray(y_pred)
@@ -109,7 +180,7 @@ def run(config: dict):
     # общая CV-схема
     cv = GroupKFold(n_splits=config["cv"]["n_splits"])
 
-    def cv_score(pipeline, X_train, y_train, groups, mode="stratified_group"):
+    def cv_score(pipeline, X_train, y_train, groups, config, mode="stratified_group"):
         """mode: 'stratified_group' (primary) или 'group' (diagnostic)."""
         n = config["cv"]["n_splits"]
         rs = config["cv"]["random_state"]
@@ -164,9 +235,10 @@ def run(config: dict):
 
             # --- CV: primary (StratifiedKFold) + diagnostic (GroupKFold) ---
             cv_primary = cv_score(pipeline, X_train, y_train, groups_train,
-                                  mode="stratified")
-            cv_diag = cv_score(pipeline, X_train, y_train, groups_train,
-                               mode="group")
+                                config=config, mode="stratified_group")
+            cv_diag    = cv_score(pipeline, X_train, y_train, groups_train,
+                                config=config, mode="group")
+
             mlflow.log_metrics({f"cv_{k}": v for k, v in cv_primary.items()})
             mlflow.log_metrics({f"cv_group_{k}": v for k, v in cv_diag.items()})
 
@@ -190,7 +262,7 @@ def run(config: dict):
             metrics = compute_metrics(y_test, pred)
             mlflow.log_metrics({f"test_{k}": v for k, v in metrics.items()})
 
-            # --- bootstrap CI ---
+            # --- Bootstrap CI метрик ---
             ci = bootstrap_ci(
                 y_test, pred,
                 n_boot=config["bootstrap"]["n_boot"],
@@ -201,9 +273,51 @@ def run(config: dict):
                 mlflow.log_metric(f"{k}_ci_lo", v["lo"])
                 mlflow.log_metric(f"{k}_ci_hi", v["hi"])
 
+            # --- Интервалы прогноза: OOF-остатки ---
+            # те же splits, что в primary CV (StratifiedGroupKFold)
+            _, primary_splits = _make_splits(
+                X_train, y_train, groups_train, config=config, mode="stratified_group",
+            )
+            oof = out_of_fold_residuals(
+                pipeline_factory=lambda: clone(pipeline),
+                X_train=X_train, y_train=y_train, splits=primary_splits,
+                alpha=config["bootstrap"]["alpha"],
+            )
+            q_lo, q_hi = oof["q_lo"], oof["q_hi"]
+            width_mean = float(q_hi - q_lo)
+            coverage = interval_coverage(y_test, pred, q_lo, q_hi)
+
+            mlflow.log_metrics({
+                "pi_q_lo": q_lo,
+                "pi_q_hi": q_hi,
+                "pi_width_mean": width_mean,
+                "pi_coverage": coverage,
+            })
+
             # --- артефакты ---
             art = Path("mlruns_artifacts") / run_name
             art.mkdir(parents=True, exist_ok=True)
+
+            # --- Артефакт: интервалы прогноза на тесте ---
+            lo_arr, hi_arr = prediction_interval(pred, q_lo, q_hi)
+            pi_df = test_df.copy()
+            pi_df["pred"] = pred
+            pi_df["pi_lo"] = lo_arr
+            pi_df["pi_hi"] = hi_arr
+            pi_df["covered"] = (pi_df["Weight"] >= lo_arr) & (pi_df["Weight"] <= hi_arr)
+            pi_df.to_csv(art / "prediction_intervals.csv", index=False)
+            mlflow.log_artifact(str(art / "prediction_intervals.csv"))
+
+            # --- График: интервалы прогноза ---
+            plot_prediction_intervals(
+                y_true=y_test, y_pred=pred,
+                lo=lo_arr, hi=hi_arr,
+                path=art / "prediction_intervals.png",
+                title=run_name,
+            )
+            mlflow.log_artifact(str(art / "prediction_intervals.png"))
+
+            
 
             preds_df = test_df.copy()
             preds_df["pred"] = pred
@@ -235,17 +349,22 @@ def run(config: dict):
 
             results[run_name] = {
                 **metrics,
-                "cv_mse": cv_primary["mse_mean"],
-                "cv_mae": cv_primary["mae_mean"],
-                "cv_r2": cv_primary["r2_mean"],
+                "cv_mse":       cv_primary["mse_mean"],
+                "cv_mae":       cv_primary["mae_mean"],
+                "cv_r2":        cv_primary["r2_mean"],
                 "cv_group_mse": cv_diag["mse_mean"],
                 "cv_group_mae": cv_diag["mae_mean"],
-                "cv_group_r2": cv_diag["r2_mean"],
+                "cv_group_r2":  cv_diag["r2_mean"],
                 "mse_ci": (ci["mse"]["lo"], ci["mse"]["hi"]),
                 "mae_ci": (ci["mae"]["lo"], ci["mae"]["hi"]),
-                "r2_ci": (ci["r2"]["lo"], ci["r2"]["hi"]),
+                "r2_ci":  (ci["r2"]["lo"],  ci["r2"]["hi"]),
                 "n_negative": n_negative,
                 "n_over_2000": n_over_2000,
+                # --- новые поля для §10 ---
+                "pi_q_lo": q_lo,
+                "pi_q_hi": q_hi,
+                "coverage": coverage,
+                "width_mean": width_mean,
             }
             return pipeline, pred, ci
 
@@ -292,7 +411,8 @@ def run(config: dict):
             ("preprocess", build_preprocessor(base_numeric, cat_cols)),
             ("reg", Ridge(alpha=alpha)),
         ])
-        m = cv_score(pipe, train_df, y_tr, groups_tr, mode="stratified_group")
+        m = cv_score(pipe, train_df, y_tr, groups_tr, config=config,
+             mode="stratified_group")
         if m["mse_mean"] < best_cv:
             best_cv, best_alpha = m["mse_mean"], alpha
 
@@ -336,11 +456,22 @@ def run(config: dict):
         finalize("E4_linear_vproxy", pipe_lin_v, train_v, test_v, y_tr, y_te, groups_tr,
                  extra_params={"model": "LinearRegression", "with_vproxy": True})
 
-    # ---------- сводка ----------
+    # --- сводка ---
     summary = pd.DataFrame(results).T
     summary.to_csv("reports/summary.csv")
+
+    # --- §10: сравнение интервалов прогноза ---
+    interval_rows = compare_intervals(results)
+    intervals_df = pd.DataFrame(interval_rows)
+    intervals_df.to_csv("reports/prediction_intervals_comparison.csv", index=False)
+    mlflow.log_artifact("reports/prediction_intervals_comparison.csv")
+
+    plot_ci_comparison(results, Path("reports/bootstrap_ci_comparison.png"))
+
     print("\n=== SUMMARY ===")
     print(summary.round(3).to_string())
+    print("\n=== PREDICTION INTERVALS (§10) ===")
+    print(intervals_df.round(3).to_string(index=False))
     return results
 
 

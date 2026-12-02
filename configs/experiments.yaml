@@ -14,9 +14,10 @@ cv:
   diagnostic_group: true     # GroupKFold как доп. диагностика
 
 bootstrap:
-    n_boot: 1000
-    alpha: 0.05               # 95% CI
-    random_state: 42
+  n_boot: 1000
+  alpha: 0.05
+  random_state: 42
+  prediction_interval: true     # §10: интервалы прогноза через OOF-остатки
 
 features:
     numeric_base: [Length1, Length2, Length3, Height, Width]
